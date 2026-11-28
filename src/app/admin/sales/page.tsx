@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
-import { AlertTriangle, Banknote, PackageOpen, Receipt, RotateCcw, ShoppingBag, TrendingUp } from 'lucide-react';
+import { AlertTriangle, Banknote, Hourglass, PackageOpen, Receipt, Repeat, RotateCcw, ShoppingBag, TrendingUp, UserMinus, Users } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input, Select } from '@/components/ui/input';
@@ -8,12 +8,14 @@ import { EmptyState } from '@/components/ui/feedback';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { PageContainer, PageHeader } from '@/components/layout/page-header';
 import { StatCard } from '@/components/admin/stat-card';
+import { ConsideringCard, ExpectedSalesCard, NoteSalesCard } from '@/components/admin/customer-insights';
 import { prisma } from '@/lib/prisma';
 import { env } from '@/lib/env';
 import { requireAdmin } from '@/lib/auth/guards';
 import { formatInr } from '@/lib/commerce/money';
 import { resolveSalesRange } from '@/lib/commerce/ranges';
 import { describeStatus, type OrderStatusValue } from '@/lib/commerce/states';
+import { CONSIDERING_DAYS, LOST_AFTER_DAYS, NEW_NOTE_DAYS, customerInsights, noteSales } from '@/lib/commerce/customers';
 import { listTransactions, salesReport, type TopProduct, type TransactionFilter } from '@/lib/commerce/reporting';
 import { cn } from '@/lib/utils';
 
@@ -54,7 +56,14 @@ export default async function AdminSalesPage({ searchParams }: { searchParams: P
   const search = (params.q ?? '').slice(0, 80);
   const page = Math.max(1, Number.parseInt(params.page ?? '1', 10) || 1);
 
-  const [report, transactions, flagged] = await Promise.all([
+  // The Customers section is newer than the rest. If its figures cannot be computed, the page
+  // still loads, with a note in that section's place, rather than failing whole.
+  const unavailable = (name: string) => (error: unknown) => {
+    console.error(`[admin] ${name} unavailable`, error);
+    return null;
+  };
+
+  const [report, transactions, flagged, customers, perNote] = await Promise.all([
     salesReport(range),
     listTransactions({ range, filter, search, page }),
     prisma.paymentTransaction.findMany({
@@ -63,6 +72,8 @@ export default async function AdminSalesPage({ searchParams }: { searchParams: P
       take: 8,
       select: { id: true, flag: true, amountMinor: true, orderId: true, providerPaymentId: true, createdAt: true },
     }),
+    customerInsights().catch(unavailable('customer insights')),
+    noteSales().catch(unavailable('sales per note')),
   ]);
 
   const href = (next: Partial<Params>) => {
@@ -85,8 +96,8 @@ export default async function AdminSalesPage({ searchParams }: { searchParams: P
         title="Sales"
         description={
           <>
-            {range.label}. Times are on the {env.analytics.timezone} clock.
-            {env.payments.mode === 'test' && <> <Badge variant="warning" className="ml-1">test mode</Badge></>}
+              {range.label}. Times are on the {env.analytics.timezone} clock.
+              {env.payments.mode === 'test' && <> <Badge variant="warning" className="ml-1">test mode</Badge></>}
           </>
         }
       />
@@ -157,6 +168,71 @@ export default async function AdminSalesPage({ searchParams }: { searchParams: P
       <p className="mt-2 text-xs text-muted-foreground">
         Conversion rate is not shown: product views and checkout opens are not recorded, so there is nothing real to divide by.
       </p>
+
+      {/* Customers — all time, whatever period is picked above. Definitions in lib/commerce/customers.ts. */}
+      <section className="mt-8 space-y-3" aria-labelledby="customers-heading">
+        <div>
+          <h2 id="customers-heading" className="text-base font-semibold tracking-tight">Customers</h2>
+          <p className="text-xs text-muted-foreground">All time · student accounts only · not affected by the period above</p>
+        </div>
+        {!customers || !perNote ? (
+          <p className="rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">
+            Customer figures could not be loaded just now. Sales and transactions above and below are unaffected. Try a refresh.
+          </p>
+        ) : (
+          <>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <StatCard
+              label="Customers"
+              value={customers.customers}
+              icon={Users}
+              tone="primary"
+              hint={
+                customers.paidNotes > 0
+                  ? `${customers.ownAll} own all ${customers.paidNotes} paid ${customers.paidNotes === 1 ? 'note' : 'notes'}`
+                  : 'Students who have paid at least once'
+              }
+            />
+            <StatCard
+              label="Repeat customers"
+              value={customers.repeatCustomers}
+              icon={Repeat}
+              tone="success"
+              hint={`${share(customers.repeatCustomers, customers.customers)} of customers bought more than once`}
+            />
+            <StatCard
+              label="Considering"
+              value={customers.considering.total}
+              icon={Hourglass}
+              tone={customers.considering.total > 0 ? 'warning' : 'default'}
+              hint={`Unfinished checkouts, last ${CONSIDERING_DAYS} days`}
+            />
+            <StatCard
+              label="Lost customers"
+              value={customers.lost}
+              icon={UserMinus}
+              tone={customers.lost > 0 ? 'warning' : 'default'}
+              hint={
+                `Skipped every paid note released since their last purchase` +
+                (customers.undecided > 0 ? ` · ${customers.undecided} still deciding on a note under ${LOST_AFTER_DAYS} days old` : '')
+              }
+            />
+          </div>
+          <div className="grid gap-6 pt-3 lg:grid-cols-2 [&>*]:min-w-0">
+            <NoteSalesCard notes={perNote} timezone={env.analytics.timezone} />
+            <div className="space-y-6">
+              <ExpectedSalesCard
+                notes={perNote.filter((note) => note.isNew)}
+                repeatCustomers={customers.repeatCustomers}
+                newNoteDays={NEW_NOTE_DAYS}
+                timezone={env.analytics.timezone}
+              />
+              <ConsideringCard considering={customers.considering} days={CONSIDERING_DAYS} timezone={env.analytics.timezone} />
+            </div>
+          </div>
+          </>
+        )}
+      </section>
 
       <section className="mt-8" aria-label="Transactions">
         <div className="flex flex-wrap items-end justify-between gap-3">
@@ -264,4 +340,10 @@ function TopList({ title, rows, empty }: { title: string; rows: TopProduct[]; em
       )}
     </div>
   );
+}
+
+/** "42%" — or a dash while there is no one to divide by. */
+function share(part: number, whole: number): string {
+  if (whole <= 0) return '—';
+  return `${Math.round((part / whole) * 100)}%`;
 }
