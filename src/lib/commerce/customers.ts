@@ -19,15 +19,13 @@ import { prisma } from '@/lib/prisma';
  *                      LOST_AFTER_DAYS — a note out for two days has not been skipped yet.
  *   Considering        a student who opened a checkout in the last CONSIDERING_DAYS days
  *                      that did not complete (abandoned, cancelled, failed or still
- *                      pending) and who still does not own what was in it.
- *   New note           a paid note that went on sale in the last NEW_NOTE_DAYS days. Its
- *                      expected earnings are today's repeat customers × its price, so the
- *                      estimate grows as repeat customers do.
+ *                      pending) and who owns none of the notes that were in it. Buying any
+ *                      of them afterwards — alone, or in a bundle — takes them off the list.
+ *   Sales per note and expected sales: see `noteSales` and `projectNoteSales` below.
  */
 
 export const LOST_AFTER_DAYS = 7;
 export const CONSIDERING_DAYS = 30;
-export const NEW_NOTE_DAYS = 30;
 const CONSIDERING_LISTED = 8;
 
 const SALE = `('PAID', 'PARTIALLY_REFUNDED')`;
@@ -113,7 +111,7 @@ export async function customerInsights(now: Date = new Date()): Promise<Customer
       lostCutoff,
     ),
 
-    // Unfinished checkouts in the window whose notes the student still does not own.
+    // Unfinished checkouts in the window, from students who have bought none of what was in them.
     prisma.$queryRawUnsafe<
       { user_id: string; name: string | null; email: string | null; status: string; amount: number; at: Date; titles: string[] }[]
     >(
@@ -124,17 +122,15 @@ export async function customerInsights(now: Date = new Date()): Promise<Customer
         WHERE o.status IN (${UNFINISHED.map((s) => `'${s}'`).join(', ')})
           AND o."createdAt" >= $1
       ),
+      -- Bought none of it since: owning even one note from the checkout means they bought.
       still_wanted AS (
         SELECT a.*
         FROM attempts a
-        WHERE EXISTS (
+        WHERE NOT EXISTS (
           SELECT 1
           FROM order_items oi, jsonb_array_elements(COALESCE(oi.contents, '[]'::jsonb)) AS item
-          WHERE oi."orderId" = a.id
-            AND NOT EXISTS (
-              SELECT 1 FROM purchase_grants g
-              WHERE g."userId" = a."userId" AND g."noteId" = item->>'noteId' AND g."revokedAt" IS NULL
-            )
+          JOIN purchase_grants g ON g."noteId" = item->>'noteId' AND g."revokedAt" IS NULL
+          WHERE oi."orderId" = a.id AND g."userId" = a."userId"
         )
       ),
       latest AS (
@@ -189,110 +185,162 @@ export interface NoteSalesRow {
   subject: string;
   releasedAt: string;
   priceMinor: number;
-  /** Repeat customers (2+ paid orders) at the moment the note went on sale: the prediction. */
-  predicted: number;
-  /** Students who own it now through a purchase that was not refunded. */
+  /** Students who own it now through a purchase that was not refunded (alone or in a bundle). */
   sold: number;
-  /** …of whom got it inside a bundle. */
-  viaBundle: number;
-  /** Today's repeat customers who already own it, so they are not expected to buy it again. */
-  repeatOwners: number;
-  /** Money from this note sold on its own, in orders that are still sales. */
-  revenueMinor: number;
-  /** On sale for less than LOST_AFTER_DAYS, so it is still selling. */
-  recent: boolean;
-  /** On sale for less than NEW_NOTE_DAYS: counted in "Expected from your new notes". */
-  isNew: boolean;
+  /** Customers who do not own it yet. */
+  candidates: number;
+  /** round(candidates × buy-again rate): further sales expected from existing customers. */
+  expectedMore: number;
+  /** expectedMore × price. */
+  expectedMoreMinor: number;
+}
+
+export interface NoteSales {
+  notes: NoteSalesRow[];
+  /** Students who own at least one note through a purchase that was not refunded. */
+  customers: number;
+  /** Times a customer bought another paid note after their first order… */
+  boughtAgain: number;
+  /** …out of the chances they had: other paid notes open to them for at least LOST_AFTER_DAYS. */
+  chances: number;
+  /** boughtAgain ÷ chances, or null with no chances yet. */
+  rate: number | null;
+  /** The rate the estimate used: `rate`, or 1 (every customer buys) while there is no history. */
+  rateUsed: number;
+  soldTotal: number;
+  expectedMoreTotal: number;
+  expectedMoreMinor: number;
+}
+
+export interface PaidNoteInput {
+  id: string;
+  title: string;
+  subject: string;
+  priceMinor: number;
+  released: Date;
+}
+
+export interface OwnershipInput {
+  userId: string;
+  noteId: string;
+  orderId: string;
+  paidAt: Date;
 }
 
 /**
- * Every paid note on sale, newest first, with what it was expected to sell and what it sold.
+ * The sales projection, as plain arithmetic so it can be checked by hand.
  *
- *   Predicted   how many repeat customers (two or more paid orders) you had when the note
- *               went on sale. Taken at that moment, so a note's prediction never moves later.
- *   Sold        students holding an active purchase of it, bought alone or in a bundle.
- *   Revenue     what single-note orders of it brought in. A bundle's price is not split
- *               across its notes, so bundle sales count in "sold" but not here.
+ *   Customer      a student who owns at least one note through a purchase that was not refunded.
+ *   First order   a customer's earliest such order (by payment time). Its notes are how they
+ *                 arrived; every other paid note is a chance to buy again.
+ *   Chance        a (customer, other paid note) pair. It counts once the note has been open to
+ *                 them for LOST_AFTER_DAYS — from the later of their first purchase and the
+ *                 note going on sale — or as soon as they buy it. A note out for two days has
+ *                 not been passed over yet.
+ *   Buy-again rate  chances taken ÷ chances. With no chances yet it is not known, and every
+ *                 customer is assumed to buy each note they do not own (rate 100%).
+ *   Expected more  for each paid note: round(customers who do not own it × rate). Its money is
+ *                 that × the note's price. Totals are the sums of the rows, so they add up.
  */
-export async function noteSales(now: Date = new Date()): Promise<NoteSalesRow[]> {
-  const recentSince = new Date(now.getTime() - LOST_AFTER_DAYS * 86_400_000);
-  const newSince = new Date(now.getTime() - NEW_NOTE_DAYS * 86_400_000);
-  const rows = await prisma.$queryRawUnsafe<
-    {
-      id: string;
-      title: string;
-      subject: string;
-      released: Date;
-      price: number;
-      predicted: bigint;
-      sold: bigint;
-      via_bundle: bigint;
-      repeat_owners: bigint;
-      revenue: bigint;
-    }[]
-  >(
-    `
-    WITH paid_notes AS (
-      SELECT n.id, n.title, n."priceMinor" AS price, s.name AS subject, ${RELEASED} AS released
+export function projectNoteSales(paidNotes: PaidNoteInput[], ownership: OwnershipInput[], now: Date = new Date()): NoteSales {
+  const settledBefore = now.getTime() - LOST_AFTER_DAYS * 86_400_000;
+
+  // Each customer's first order and every note they own.
+  const byCustomer = new Map<string, { firstOrder: string; firstPaid: number; owned: Set<string>; firstNotes: Set<string> }>();
+  for (const row of ownership) {
+    const paid = row.paidAt.getTime();
+    let entry = byCustomer.get(row.userId);
+    if (!entry) {
+      entry = { firstOrder: row.orderId, firstPaid: paid, owned: new Set(), firstNotes: new Set() };
+      byCustomer.set(row.userId, entry);
+    }
+    if (paid < entry.firstPaid || (paid === entry.firstPaid && row.orderId < entry.firstOrder)) {
+      entry.firstOrder = row.orderId;
+      entry.firstPaid = paid;
+    }
+    entry.owned.add(row.noteId);
+  }
+  for (const row of ownership) {
+    const entry = byCustomer.get(row.userId)!;
+    if (row.orderId === entry.firstOrder) entry.firstNotes.add(row.noteId);
+  }
+
+  let boughtAgain = 0;
+  let chances = 0;
+  for (const entry of byCustomer.values()) {
+    for (const note of paidNotes) {
+      if (entry.firstNotes.has(note.id)) continue;
+      if (entry.owned.has(note.id)) {
+        boughtAgain += 1;
+        chances += 1;
+      } else if (Math.max(entry.firstPaid, note.released.getTime()) <= settledBefore) {
+        chances += 1;
+      }
+    }
+  }
+  const rate = chances > 0 ? boughtAgain / chances : null;
+  const rateUsed = rate ?? 1;
+  const customers = byCustomer.size;
+
+  const notes: NoteSalesRow[] = paidNotes
+    .slice()
+    .sort((x, y) => y.released.getTime() - x.released.getTime() || x.title.localeCompare(y.title))
+    .map((note) => {
+      let sold = 0;
+      for (const entry of byCustomer.values()) if (entry.owned.has(note.id)) sold += 1;
+      const candidates = customers - sold;
+      const expectedMore = Math.round(candidates * rateUsed);
+      return {
+        noteId: note.id,
+        title: note.title,
+        subject: note.subject,
+        releasedAt: note.released.toISOString(),
+        priceMinor: note.priceMinor,
+        sold,
+        candidates,
+        expectedMore,
+        expectedMoreMinor: expectedMore * note.priceMinor,
+      };
+    });
+
+  return {
+    notes,
+    customers,
+    boughtAgain,
+    chances,
+    rate,
+    rateUsed,
+    soldTotal: notes.reduce((sum, row) => sum + row.sold, 0),
+    expectedMoreTotal: notes.reduce((sum, row) => sum + row.expectedMore, 0),
+    expectedMoreMinor: notes.reduce((sum, row) => sum + row.expectedMoreMinor, 0),
+  };
+}
+
+/** Every paid note on sale, newest first, with what it sold and what it is still expected to sell. */
+export async function noteSales(now: Date = new Date()): Promise<NoteSales> {
+  const [notes, ownership] = await Promise.all([
+    prisma.$queryRawUnsafe<{ id: string; title: string; subject: string; price: number; released: Date }[]>(
+      `
+      SELECT n.id, n.title, s.name AS subject, n."priceMinor" AS price, ${RELEASED} AS released
       FROM notes n JOIN subjects s ON s.id = n."subjectId"
       WHERE n."isPaid" = true AND n.status = 'PUBLISHED'
+      `,
     ),
-    sales AS (
-      SELECT o.id, o."userId", o."paidAt"
-      FROM orders o JOIN users u ON u.id = o."userId" AND u.role = 'STUDENT'
-      WHERE o.status IN ${SALE} AND o."paidAt" IS NOT NULL
-    ),
-    owners AS (
-      SELECT g."noteId", g."userId", bool_or(oi."productType" = 'BUNDLE') AS bundle
+    // Notes owned by students through purchases that still stand.
+    prisma.$queryRawUnsafe<{ user_id: string; note_id: string; order_id: string; paid_at: Date }[]>(
+      `
+      SELECT DISTINCT g."userId" AS user_id, g."noteId" AS note_id, o.id AS order_id, o."paidAt" AS paid_at
       FROM purchase_grants g
       JOIN order_items oi ON oi.id = g."orderItemId"
-      JOIN sales x ON x.id = oi."orderId"
-      WHERE g."revokedAt" IS NULL
-      GROUP BY g."noteId", g."userId"
+      JOIN orders o ON o.id = oi."orderId"
+      JOIN users u ON u.id = g."userId" AND u.role = 'STUDENT'
+      WHERE g."revokedAt" IS NULL AND o.status IN ${SALE} AND o."paidAt" IS NOT NULL
+      `,
     ),
-    repeat_now AS (
-      SELECT x."userId" FROM sales x GROUP BY x."userId" HAVING count(*) >= 2
-    )
-    SELECT p.id, p.title, p.subject, p.released, p.price,
-           (SELECT count(*) FROM (
-              SELECT x."userId" FROM sales x WHERE x."paidAt" < p.released
-              GROUP BY x."userId" HAVING count(*) >= 2) r) AS predicted,
-           (SELECT count(*) FROM owners w WHERE w."noteId" = p.id) AS sold,
-           (SELECT count(*) FROM owners w WHERE w."noteId" = p.id AND w.bundle) AS via_bundle,
-           (SELECT count(*) FROM owners w JOIN repeat_now r ON r."userId" = w."userId"
-             WHERE w."noteId" = p.id) AS repeat_owners,
-           (SELECT COALESCE(sum(oi."amountMinor"), 0) FROM order_items oi JOIN sales x ON x.id = oi."orderId"
-             WHERE oi."noteId" = p.id AND oi."productType" = 'NOTE') AS revenue
-    FROM paid_notes p
-    ORDER BY p.released DESC, p.title ASC
-    `,
+  ]);
+  return projectNoteSales(
+    notes.map((note) => ({ id: note.id, title: note.title, subject: note.subject, priceMinor: Number(note.price), released: note.released })),
+    ownership.map((row) => ({ userId: row.user_id, noteId: row.note_id, orderId: row.order_id, paidAt: row.paid_at })),
+    now,
   );
-  return rows.map((row) => ({
-    noteId: row.id,
-    title: row.title,
-    subject: row.subject,
-    releasedAt: row.released.toISOString(),
-    priceMinor: Number(row.price),
-    predicted: Number(row.predicted),
-    sold: Number(row.sold),
-    viaBundle: Number(row.via_bundle),
-    repeatOwners: Number(row.repeat_owners),
-    revenueMinor: Number(row.revenue),
-    recent: row.released >= recentSince,
-    isNew: row.released >= newSince,
-  }));
-}
-
-/**
- * What the new notes (on sale for under NEW_NOTE_DAYS) should still bring in: for each, its
- * price once for every repeat customer who does not own it yet. Added to total sales, this is
- * the Overview's "Expected total sales". A repeat customer who buys a new note moves money
- * from here into total sales, so the sum does not jump.
- */
-export function expectedFromNewNotes(notes: NoteSalesRow[], repeatCustomers: number): { toComeMinor: number; newNotes: number } {
-  const fresh = notes.filter((note) => note.isNew);
-  return {
-    toComeMinor: fresh.reduce((sum, note) => sum + Math.max(0, repeatCustomers - note.repeatOwners) * note.priceMinor, 0),
-    newNotes: fresh.length,
-  };
 }

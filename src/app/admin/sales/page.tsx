@@ -8,14 +8,14 @@ import { EmptyState } from '@/components/ui/feedback';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { PageContainer, PageHeader } from '@/components/layout/page-header';
 import { StatCard } from '@/components/admin/stat-card';
-import { ConsideringCard, ExpectedSalesCard, NoteSalesCard } from '@/components/admin/customer-insights';
+import { ConsideringCard, NoteSalesCard } from '@/components/admin/customer-insights';
 import { prisma } from '@/lib/prisma';
 import { env } from '@/lib/env';
 import { requireAdmin } from '@/lib/auth/guards';
 import { formatInr } from '@/lib/commerce/money';
 import { resolveSalesRange } from '@/lib/commerce/ranges';
 import { describeStatus, type OrderStatusValue } from '@/lib/commerce/states';
-import { CONSIDERING_DAYS, LOST_AFTER_DAYS, NEW_NOTE_DAYS, customerInsights, noteSales } from '@/lib/commerce/customers';
+import { CONSIDERING_DAYS, LOST_AFTER_DAYS, customerInsights, noteSales } from '@/lib/commerce/customers';
 import { listTransactions, salesReport, type TopProduct, type TransactionFilter } from '@/lib/commerce/reporting';
 import { cn } from '@/lib/utils';
 
@@ -205,7 +205,7 @@ export default async function AdminSalesPage({ searchParams }: { searchParams: P
               value={customers.considering.total}
               icon={Hourglass}
               tone={customers.considering.total > 0 ? 'warning' : 'default'}
-              hint={`Unfinished checkouts, last ${CONSIDERING_DAYS} days`}
+              hint={`Didn't finish paying and haven't bought since · last ${CONSIDERING_DAYS} days`}
             />
             <StatCard
               label="Lost customers"
@@ -219,16 +219,8 @@ export default async function AdminSalesPage({ searchParams }: { searchParams: P
             />
           </div>
           <div className="grid gap-6 pt-3 lg:grid-cols-2 [&>*]:min-w-0">
-            <NoteSalesCard notes={perNote} timezone={env.analytics.timezone} />
-            <div className="space-y-6">
-              <ExpectedSalesCard
-                notes={perNote.filter((note) => note.isNew)}
-                repeatCustomers={customers.repeatCustomers}
-                newNoteDays={NEW_NOTE_DAYS}
-                timezone={env.analytics.timezone}
-              />
-              <ConsideringCard considering={customers.considering} days={CONSIDERING_DAYS} timezone={env.analytics.timezone} />
-            </div>
+            <NoteSalesCard sales={perNote} timezone={env.analytics.timezone} />
+            <ConsideringCard considering={customers.considering} days={CONSIDERING_DAYS} timezone={env.analytics.timezone} />
           </div>
           </>
         )}

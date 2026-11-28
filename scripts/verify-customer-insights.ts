@@ -132,6 +132,9 @@ async function main() {
   const bundle = await prisma.bundle.create({
     data: { title: `${TAG} Bundle`, priceMinor: 5000, isActive: true, items: { create: [{ noteId: n2.id }, { noteId: n3.id }] } },
   });
+  const bundle2 = await prisma.bundle.create({
+    data: { title: `${TAG} Bundle 2`, priceMinor: 7000, isActive: true, items: { create: [{ noteId: n3.id }, { noteId: n4.id }] } },
+  });
 
   const student = (key: string, role: 'STUDENT' | 'ADMIN' = 'STUDENT') =>
     prisma.user.create({ data: { email: `${PREFIX}+${key}@example.test`, name: `Student ${key}`, passwordHash: 'x', role } });
@@ -208,11 +211,14 @@ async function main() {
   await order(F, 'PAID', ago(1), { note: n1 });
   // G: payment still pending.
   await order(G, 'PENDING', ago(3), { note: n3 });
+  // B also closed a checkout for Bundle 2 (N3 + N4). B already owns N3, so B has bought from
+  // it and is not "considering" — under the old rule (owns all of it?) B would have been listed.
+  await order(B, 'CANCELLED', ago(5), { bundle: bundle2, notes: [n3.id, n4.id] });
   // H is an admin; a test purchase never counts.
   await order(H, 'PAID', ago(50), { note: n1 });
   await order(H, 'PAID', ago(40), { note: n2 });
 
-  const { customerInsights, noteSales, expectedFromNewNotes } = await import('../src/lib/commerce/customers');
+  const { customerInsights, noteSales, projectNoteSales } = await import('../src/lib/commerce/customers');
 
   // ---------------------------------------------------------------------------
   section('1. Customer counts');
@@ -224,51 +230,93 @@ async function main() {
   equal('lost: only C (skipped notes out for over a week)', insights.lost, 1);
   equal('still deciding: only B (N4 is under a week old)', insights.undecided, 1);
 
-  section('2. Considering buying');
+  section('2. Considering buying: only students who bought none of it');
   equal('three students: D, E and G', insights.considering.total, 3);
   equal('one closed checkout (D)', insights.considering.abandoned, 1);
   equal('one failed payment (E)', insights.considering.failed, 1);
   equal('one pending payment (G)', insights.considering.pending, 1);
   const consideringIds = new Set(insights.considering.rows.map((row) => row.userId));
   check('F, who paid after closing a checkout, is not listed', !consideringIds.has(F.id));
+  check('B, who owns a note from the bundle they abandoned, is not listed', !consideringIds.has(B.id));
+  check('D is listed: the refunded N2 was a different note, and D owns nothing', consideringIds.has(D.id));
   check('the admin is never listed', !consideringIds.has(H.id));
   equal('newest first: E (yesterday)', insights.considering.rows[0]?.userId, E.id);
   equal('E is listed with what they tried to buy', insights.considering.rows[0]?.titles.join(','), n4.title);
 
   section('3. Sales per note');
-  const perNote = await noteSales(now);
-  equal('four paid notes listed', perNote.length, 4);
-  equal('newest on sale first: N4 (switched to paid 3 days ago)', perNote.map((row) => row.title.replace(`${TAG} `, '')).join(','), 'N4,N3,N2,N1');
-  const row = (n: { id: string }) => perNote.find((r) => r.noteId === n.id)!;
+  // Worked by hand. Customers A, B, C, F (first orders all N1). Chances to buy again, counted
+  // once a note has been open to the customer for 7 days, or at once if they bought it:
+  //   A: N2, N3, N4 all bought            → 3 bought / 3 chances
+  //   B: N2, N3 bought (bundle); N4 open 3 days, not yet a chance → 2 / 2
+  //   C: N2 (open 40 days), N3 (10 days) not bought; N4 (3 days) not yet → 0 / 2
+  //   F: first bought yesterday, nothing open a week yet           → 0 / 0
+  //   buy-again rate = 5 / 7
+  // Expected more = round(customers who don't own it × 5/7):
+  //   N1: 4 own it → 0 · N2: C, F → round(1.43) = 1 · N3: C, F → 1 · N4: B, C, F → round(2.14) = 2
+  const sales = await noteSales(now);
+  const row = (n: { id: string }) => sales.notes.find((r) => r.noteId === n.id)!;
+  equal('four paid notes listed', sales.notes.length, 4);
+  equal('newest on sale first: N4 (switched to paid 3 days ago)', sales.notes.map((r) => r.title.replace(`${TAG} `, '')).join(','), 'N4,N3,N2,N1');
   check('N1 keeps its publish date (a paid-to-paid price change is not a release)', Math.abs(new Date(row(n1).releasedAt).getTime() - ago(60).getTime()) < 1000);
-  equal('N1 predicted 0 (nobody had bought twice 60 days ago)', row(n1).predicted, 0);
-  equal('N2 predicted 0 (A and B had one order each)', row(n2).predicted, 0);
-  equal('N3 predicted 2 (A and B had two orders each)', row(n3).predicted, 2);
-  equal('N4 predicted 2', row(n4).predicted, 2);
-  equal('N1 sold 4: A, B, C, F (not the admin)', row(n1).sold, 4);
+  equal('customers: 4 (the admin and refunded D are not)', sales.customers, 4);
+  equal('same customer count as the Customers card', sales.customers, insights.customers);
+  equal('bought again: 5 times', sales.boughtAgain, 5);
+  equal('chances: 7', sales.chances, 7);
+  check('buy-again rate 5/7', sales.rate !== null && Math.abs(sales.rate - 5 / 7) < 1e-9, String(sales.rate));
+  equal('N1 sold 4: A, B, C, F', row(n1).sold, 4);
   equal('N2 sold 2: A, and B in the bundle (refunded D does not count)', row(n2).sold, 2);
-  equal('N2: 1 sold in a bundle', row(n2).viaBundle, 1);
   equal('N3 sold 2', row(n3).sold, 2);
   equal('N4 sold 1: A', row(n4).sold, 1);
-  equal('N1 earned ₹76 from single sales', row(n1).revenueMinor, 7600);
-  equal('N2 earned ₹29 (the refunded order is not earnings, the bundle is not split)', row(n2).revenueMinor, 2900);
-  equal('N4 earned ₹49', row(n4).revenueMinor, 4900);
-  equal('N3: both repeat customers already own it', row(n3).repeatOwners, 2);
-  equal('N4: one repeat customer owns it', row(n4).repeatOwners, 1);
-  check('new notes (under 30 days): N3 and N4 only', row(n3).isNew && row(n4).isNew && !row(n2).isNew && !row(n1).isNew);
-  check('still selling (under 7 days): N4 only', row(n4).recent && !row(n3).recent);
+  equal('N1: nobody left to buy it, 0 more', row(n1).expectedMore, 0);
+  equal('N2: 2 candidates → 1 more', row(n2).expectedMore, 1);
+  equal('N3: 2 candidates → 1 more', row(n3).expectedMore, 1);
+  equal('N4: 3 candidates → 2 more', row(n4).expectedMore, 2);
+  equal('N4 candidates: B, C, F', row(n4).candidates, 3);
+  equal('N2 expected money: 1 × ₹29', row(n2).expectedMoreMinor, 2900);
+  equal('N4 expected money: 2 × ₹49', row(n4).expectedMoreMinor, 9800);
+  equal('sold in total: 4 + 2 + 2 + 1 = 9', sales.soldTotal, 9);
+  equal('more expected in total: 0 + 1 + 1 + 2 = 4', sales.expectedMoreTotal, 4);
+  equal('expected money in total: ₹29 + ₹39 + ₹98 = ₹166', sales.expectedMoreMinor, 16600);
+  equal('the total is exactly the sum of the rows', sales.expectedMoreMinor, sales.notes.reduce((sum, r) => sum + r.expectedMoreMinor, 0));
+  check('sold + candidates = customers on every row', sales.notes.every((r) => r.sold + r.candidates === sales.customers));
 
-  section('4. Expected total sales');
-  const expected = expectedFromNewNotes(perNote, insights.repeatCustomers);
-  equal('two new notes counted', expected.newNotes, 2);
-  equal('still to come: B buying N4 = ₹49', expected.toComeMinor, 4900);
-  const afterB = expectedFromNewNotes(
-    perNote.map((r) => (r.noteId === n4.id ? { ...r, repeatOwners: 2 } : r)),
-    insights.repeatCustomers,
+  section('4. The projection on its own');
+  const day = (d: number) => ago(d);
+  const p = (id: string, price: number, released: number) => ({ id, title: id, subject: 's', priceMinor: price, released: day(released) });
+  const own = (userId: string, noteId: string, orderId: string, paid: number) => ({ userId, noteId, orderId, paidAt: day(paid) });
+
+  // Your data today: one customer bought Unit 1 24 days ago; Units 2, 4, 5 were on sale before that.
+  const today = projectNoteSales([p('U1', 1900, 29), p('U2', 1900, 28), p('U4', 1900, 28), p('U5', 1900, 28)], [own('s2', 'U1', 'o1', 24)], now);
+  equal('one customer skipped 3 notes for 24 days: rate 0%', today.rate, 0);
+  equal('…so no further sales are expected', today.expectedMoreTotal, 0);
+
+  const fresh = projectNoteSales([p('X', 1900, 60), p('Y', 2900, 2)], [own('u', 'X', 'o1', 30)], now);
+  equal('a note out 2 days is not a chance yet: no history', fresh.chances, 0);
+  equal('no history: rate unknown', fresh.rate, null);
+  equal('no history: every customer assumed to buy (100%)', fresh.rateUsed, 1);
+  equal('…so Y expects its one candidate: ₹29', fresh.expectedMoreMinor, 2900);
+
+  const bundleFirst = projectNoteSales([p('X', 1900, 60), p('Y', 2900, 60), p('Z', 3900, 60)], [own('u', 'X', 'b', 40), own('u', 'Y', 'b', 40)], now);
+  equal('notes from the first order (a bundle) are not "bought again"', bundleFirst.boughtAgain, 0);
+  equal('only Z was a chance', bundleFirst.chances, 1);
+
+  const sameDay = projectNoteSales([p('X', 1900, 60), p('Y', 1900, 60)], [own('u', 'X', 'o1', 30), own('u', 'Y', 'o2', 10)], now);
+  equal('a second order later counts as buying again: 1 of 1', sameDay.rate, 1);
+
+  const none = projectNoteSales([p('X', 1900, 60)], [], now);
+  equal('no customers: nothing expected', none.expectedMoreTotal, 0);
+  equal('no customers: rate unknown', none.rate, null);
+
+  // Rounding never breaks the total: each row is rounded, and the total is the sum of the rounded rows.
+  const half = projectNoteSales(
+    [p('A1', 1000, 60), p('A2', 1000, 60), p('A3', 1000, 60), p('A4', 1000, 60), p('A5', 1000, 60)],
+    [own('u1', 'A1', 'o1', 50), own('u1', 'A2', 'o2', 40), own('u1', 'A3', 'o3', 40), own('u2', 'A1', 'o4', 50)],
+    now,
   );
-  equal('once B buys N4, nothing more is expected', afterB.toComeMinor, 0);
-  equal('a third repeat customer adds every new note again: ₹39 + ₹49 + ₹49', expectedFromNewNotes(perNote, 3).toComeMinor, 3900 + 4900 + 4900);
-  equal('no new notes, nothing expected', expectedFromNewNotes(perNote.filter((r) => !r.isNew), 5).toComeMinor, 0);
+  // u1: A2, A3 bought, A4, A5 not → 2/4; u2: A2..A5 not → 0/4; rate 2/8 = 0.25
+  check('rate 2/8', half.rate === 0.25, String(half.rate));
+  equal('A4: 2 candidates × 0.25 = 0.5 → 1', half.notes.find((r) => r.noteId === 'A4')!.expectedMore, 1);
+  equal('rows add up to the total', half.expectedMoreMinor, half.notes.reduce((sum, r) => sum + r.expectedMoreMinor, 0));
 
   section('5. An empty shop');
   await cleanup();
@@ -276,7 +324,9 @@ async function main() {
   equal('no customers', empty.customers, 0);
   equal('nobody lost', empty.lost, 0);
   equal('nobody considering', empty.considering.total, 0);
-  equal('no notes listed', (await noteSales(now)).length, 0);
+  const emptySales = await noteSales(now);
+  equal('no notes listed', emptySales.notes.length, 0);
+  equal('nothing expected', emptySales.expectedMoreMinor, 0);
 }
 
 main()

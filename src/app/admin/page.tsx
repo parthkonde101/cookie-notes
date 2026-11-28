@@ -26,7 +26,7 @@ import { requireAdmin } from '@/lib/auth/guards';
 import { adminOverview } from '@/lib/analytics/queries';
 import { formatInr } from '@/lib/commerce/money';
 import { salesTotals } from '@/lib/commerce/reporting';
-import { CONSIDERING_DAYS, NEW_NOTE_DAYS, customerInsights, expectedFromNewNotes, noteSales } from '@/lib/commerce/customers';
+import { CONSIDERING_DAYS, customerInsights, noteSales } from '@/lib/commerce/customers';
 import { activeByMonth, registrationsByMonth, studyHours, studySubjects } from '@/lib/analytics/study';
 import { CHART_SETTINGS_COOKIE } from '@/lib/analytics/chart-settings';
 import { readChartChoices } from '@/lib/analytics/chart-settings-server';
@@ -63,10 +63,9 @@ export default async function AdminDashboard() {
     noteSales().catch(unavailable('sales per note')),
   ]);
 
-  // Expected total sales: total sales so far, plus what the new notes (paid, on sale for under
-  // NEW_NOTE_DAYS) bring in once every repeat customer who hasn't bought one yet buys it.
-  const { toComeMinor, newNotes } = expectedFromNewNotes(perNote ?? [], customers?.repeatCustomers ?? 0);
-  const expectedTotalMinor = salesAll.netMinor + toComeMinor;
+  // Expected total sales: the Total sales figure beside it, plus the further sales expected from
+  // existing customers (the sum of Sales per note's "+₹ expected"). See projectNoteSales.
+  const expectedTotalMinor = salesAll.netMinor + (perNote?.expectedMoreMinor ?? 0);
   const notLoaded = 'Could not be loaded just now · try a refresh';
 
   // Nothing to show until selling has been switched on or the first sale or refund has happened.
@@ -98,15 +97,15 @@ export default async function AdminDashboard() {
             />
             <StatCard
               label="Expected total sales"
-              value={customers && perNote ? formatInr(expectedTotalMinor) : '—'}
+              value={perNote ? formatInr(expectedTotalMinor) : '—'}
               icon={Target}
               tone="primary"
               hint={
-                !customers || !perNote
+                !perNote
                   ? notLoaded
-                  : newNotes === 0
-                  ? `Estimate · no paid note went on sale in the last ${NEW_NOTE_DAYS} days`
-                  : `Estimate · ${formatInr(salesAll.netMinor)} now + ${formatInr(toComeMinor)} when your ${customers.repeatCustomers} repeat ${customers.repeatCustomers === 1 ? 'customer buys' : 'customers buy'} the ${newNotes} new ${newNotes === 1 ? 'note' : 'notes'}`
+                  : `Estimate · ${formatInr(salesAll.netMinor)} now + ${formatInr(perNote.expectedMoreMinor)} from ${perNote.expectedMoreTotal} more ${perNote.expectedMoreTotal === 1 ? 'sale' : 'sales'}${
+                      perNote.rate === null ? '' : ` at your ${Math.round(perNote.rate * 100)}% buy-again rate`
+                    }`
               }
             />
           </div>
@@ -133,11 +132,11 @@ export default async function AdminDashboard() {
               value={customers ? customers.considering.total : '—'}
               icon={Hourglass}
               tone={customers && customers.considering.total > 0 ? 'warning' : 'default'}
-              hint={customers ? `Unfinished checkouts, last ${CONSIDERING_DAYS} days` : notLoaded}
+              hint={customers ? `Didn't finish paying and haven't bought since · last ${CONSIDERING_DAYS} days` : notLoaded}
             />
           </div>
           {perNote ? (
-            <NoteSalesCard notes={perNote} timezone={env.analytics.timezone} compact />
+            <NoteSalesCard sales={perNote} timezone={env.analytics.timezone} compact />
           ) : (
             <p className="rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">
               Sales per note could not be loaded just now. Try a refresh.

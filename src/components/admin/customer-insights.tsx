@@ -6,17 +6,19 @@ import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { formatInr } from '@/lib/commerce/money';
 import { cn, pluralize } from '@/lib/utils';
-import type { CustomerInsights, ConsideringRow, NoteSalesRow } from '@/lib/commerce/customers';
+import type { CustomerInsights, ConsideringRow, NoteSales } from '@/lib/commerce/customers';
 
 /**
  * The charts in the Customers section of the Sales page. They are plain HTML bars rather than an SVG chart: every row carries its
  * own numbers as text, so nothing depends on hovering (most admins are on a phone), and
  * a long note title wraps instead of being cut.
  *
- * One fill, the brand colour, for what sold; the predicted figure is an upright tick.
+ * Sales per note uses two shades of the brand colour on one bar: solid for what sold, light
+ * for what is still expected, so the bar's full length is the note's expected total.
  */
 
 const POSITIVE = 'bg-primary';
+const EXPECTED = 'bg-primary/35';
 
 type Segment = { value: number; className: string; label: string };
 
@@ -43,87 +45,7 @@ function StackBar({ segments, max, className }: { segments: Segment[]; max: numb
 }
 
 // ---------------------------------------------------------------------------
-// 1. Expected earnings from the new notes on sale
-// ---------------------------------------------------------------------------
-
-export function ExpectedSalesCard({
-  notes,
-  repeatCustomers,
-  newNoteDays,
-  timezone,
-}: {
-  /** The paid notes that went on sale within `newNoteDays`. */
-  notes: NoteSalesRow[];
-  repeatCustomers: number;
-  newNoteDays: number;
-  timezone: string;
-}) {
-  const date = new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short', timeZone: timezone });
-  const rows = notes.map((note) => ({ ...note, expectedMinor: repeatCustomers * note.priceMinor }));
-  const expected = rows.reduce((sum, row) => sum + row.expectedMinor, 0);
-  const earned = rows.reduce((sum, row) => sum + row.revenueMinor, 0);
-
-  return (
-    <Card>
-      <CardHeader className="pb-3">
-        <CardTitle>Expected from your new notes</CardTitle>
-        <CardDescription className="mt-1.5">
-          Paid notes on sale in the last {newNoteDays} days. Expected = your repeat customers today × the note&rsquo;s price, so it
-          rises as more students buy again.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        {rows.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            No paid note went on sale in the last {newNoteDays} days. Put one on sale and its expected earnings appear here.
-          </p>
-        ) : (
-          <>
-            <div>
-              <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Expected</p>
-              <p className="stat-value mt-1">{formatInr(expected)}</p>
-              <p className="text-xs text-muted-foreground">
-                {pluralize(repeatCustomers, 'repeat customer')} × {pluralize(rows.length, 'new note')} · earned so far {formatInr(earned)}
-              </p>
-            </div>
-            <ol className="space-y-3">
-              {rows.map((row) => (
-                <li key={row.noteId}>
-                  <div className="flex items-baseline justify-between gap-3 text-sm">
-                    <span className="min-w-0">
-                      {row.title}
-                      <span className="block text-xs text-muted-foreground">
-                        on sale {date.format(new Date(row.releasedAt))} · {formatInr(row.priceMinor)}
-                        {row.viaBundle > 0 && ` · ${row.viaBundle} sold in bundles (not in earned)`}
-                      </span>
-                    </span>
-                    <span className="shrink-0 text-right text-xs tabular-nums text-muted-foreground">
-                      <span className="text-sm font-medium text-foreground">{formatInr(row.revenueMinor)}</span>
-                      <span className="block">of {formatInr(row.expectedMinor)} expected</span>
-                    </span>
-                  </div>
-                  <StackBar
-                    className="mt-1.5"
-                    max={Math.max(row.expectedMinor, row.revenueMinor, 1)}
-                    segments={[{ value: row.revenueMinor, className: POSITIVE, label: 'Earned' }]}
-                  />
-                </li>
-              ))}
-            </ol>
-            {repeatCustomers === 0 && (
-              <p className="text-xs text-muted-foreground">
-                You have no repeat customers yet, so nothing is expected. This fills in as students buy a second time.
-              </p>
-            )}
-          </>
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// 2. Considering buying: checkouts that didn't finish
+// 1. Considering buying: checkouts that didn't finish
 // ---------------------------------------------------------------------------
 
 const STATUS_COPY: Record<ConsideringRow['status'], { label: string; variant: 'secondary' | 'destructive' | 'warning' }> = {
@@ -153,7 +75,7 @@ export function ConsideringCard({
       <CardHeader className="pb-3">
         <CardTitle>Considering buying</CardTitle>
         <CardDescription className="mt-1.5">
-          Students who started paying in the last {days} days but didn&rsquo;t finish, and still don&rsquo;t own the notes.
+          Students who started paying in the last {days} days, didn&rsquo;t finish, and haven&rsquo;t bought any of those notes since.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -196,47 +118,40 @@ export function ConsideringCard({
 }
 
 // ---------------------------------------------------------------------------
-// 3. Sales per note: predicted (repeat customers at release) vs actually sold
+// 2. Sales per note: sold, and expected from existing customers
 // ---------------------------------------------------------------------------
 
 const NOTES_SHOWN = 10;
-
-/** A bullet bar: the fill is what sold, the upright tick is what was predicted. */
-function BulletBar({ sold, predicted, max }: { sold: number; predicted: number; max: number }) {
-  const at = (value: number) => `${max > 0 ? Math.min(100, (value / max) * 100) : 0}%`;
-  return (
-    <div className="relative mt-1.5 h-2.5 w-full rounded-full bg-muted" aria-hidden>
-      {sold > 0 && <div className={cn('h-full rounded-full', POSITIVE)} style={{ width: at(sold) }} title={`Sold: ${sold}`} />}
-      <div
-        className="absolute -top-1 h-[18px] w-[3px] -translate-x-1/2 rounded-full bg-foreground ring-2 ring-card"
-        style={{ left: predicted === 0 ? '1.5px' : at(predicted) }}
-        title={`Predicted: ${predicted}`}
-      />
-    </div>
-  );
-}
-
 const COMPACT_SHOWN = 5;
 
+/** "1 customer bought another note 3 times out of 7 chances (43%)" — or the assumption in use. */
+function rateSentence(sales: NoteSales): string {
+  if (sales.customers === 0) return 'No customers yet, so no further sales are expected.';
+  if (sales.rate === null) {
+    return 'No buying history yet, so every customer is expected to buy each note they don’t own. This updates as they buy or pass on notes.';
+  }
+  return `Buy-again rate ${Math.round(sales.rate * 100)}%: after their first purchase, customers bought ${sales.boughtAgain} of the ${pluralize(sales.chances, 'other note')} open to them for over a week.`;
+}
+
 /**
- * `compact` is the Overview's version: the five newest notes, one line each (title,
- * sold / predicted, the bar), and a link to the Sales page for the full card.
+ * Each paid note: how many have sold, and how many more existing customers are expected to buy
+ * (customers who don't own it × the buy-again rate). `compact` is the Overview's version: the five
+ * newest notes, one line each, and a link to the Sales page.
  */
 export function NoteSalesCard({
-  notes,
+  sales,
   timezone,
   compact = false,
 }: {
-  notes: NoteSalesRow[];
+  sales: NoteSales;
   timezone: string;
   compact?: boolean;
 }) {
   const [all, setAll] = useState(false);
   const date = new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: timezone });
+  const notes = sales.notes;
   const shown = compact ? notes.slice(0, COMPACT_SHOWN) : all ? notes : notes.slice(0, NOTES_SHOWN);
-  const max = Math.max(1, ...notes.map((note) => Math.max(note.sold, note.predicted)));
-  const sold = notes.reduce((sum, note) => sum + note.sold, 0);
-  const predicted = notes.reduce((sum, note) => sum + note.predicted, 0);
+  const max = Math.max(1, ...notes.map((note) => note.sold + note.expectedMore));
 
   return (
     <Card>
@@ -250,8 +165,7 @@ export function NoteSalesCard({
           )}
         </div>
         <CardDescription className="mt-1.5">
-          {compact ? 'Sold vs predicted, newest first.' : 'Each paid note, newest first.'} Predicted = your repeat customers on the
-          day it went on sale.
+          Sold so far, and how many more of your existing customers are expected to buy each note.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -260,9 +174,9 @@ export function NoteSalesCard({
         ) : (
           <>
             <p className="text-sm">
-              <span className="font-medium tabular-nums">{sold} sold</span>
+              <span className="font-medium tabular-nums">{sales.soldTotal} sold</span>
               <span className="text-muted-foreground">
-                {' '}against {predicted} predicted, across {pluralize(notes.length, 'paid note')}.
+                {' '}· {sales.expectedMoreTotal} more expected ({formatInr(sales.expectedMoreMinor)}) · {pluralize(sales.customers, 'customer')}
               </span>
             </p>
             <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
@@ -271,56 +185,45 @@ export function NoteSalesCard({
                 Sold
               </li>
               <li className="flex items-center gap-1.5">
-                <span className="inline-block h-3.5 w-[3px] rounded-full bg-foreground" aria-hidden />
-                Predicted
+                <span className={cn('inline-block h-2.5 w-4 rounded-full', EXPECTED)} aria-hidden />
+                Expected more
               </li>
             </ul>
             <ol className={compact ? 'space-y-3' : 'space-y-4'}>
-              {shown.map((note) => {
-                const gap = note.sold - note.predicted;
-                const verdict = note.recent
-                  ? 'selling now'
-                  : note.sold === 0 && note.predicted === 0
-                    ? 'no sales yet'
-                    : gap === 0
-                      ? 'on target'
-                      : gap > 0
-                        ? `${gap} above`
-                        : `${-gap} below`;
-                return (
-                  <li key={note.noteId}>
-                    <div className="flex items-baseline justify-between gap-3 text-sm">
-                      <span className="min-w-0">
-                        {note.title}
-                        {!compact && (
-                          <span className="block text-xs text-muted-foreground">
-                            {note.subject} · on sale {date.format(new Date(note.releasedAt))} · {formatInr(note.priceMinor)}
-                          </span>
-                        )}
-                      </span>
-                      <span className="shrink-0 text-right text-xs tabular-nums text-muted-foreground">
-                        <span className="text-sm font-medium text-foreground">
-                          {note.sold} <span className="font-normal text-muted-foreground">/ {note.predicted}</span>
+              {shown.map((note) => (
+                <li key={note.noteId}>
+                  <div className="flex items-baseline justify-between gap-3 text-sm">
+                    <span className="min-w-0">
+                      {note.title}
+                      {!compact && (
+                        <span className="block text-xs text-muted-foreground">
+                          {note.subject} · on sale {date.format(new Date(note.releasedAt))} · {formatInr(note.priceMinor)}
                         </span>
-                        {!compact && <span className="block">{verdict}</span>}
-                      </span>
-                    </div>
-                    <BulletBar sold={note.sold} predicted={note.predicted} max={max} />
-                    {!compact && (
-                      <p className="mt-1 text-xs tabular-nums text-muted-foreground">
-                        Expected {formatInr(note.predicted * note.priceMinor)} · earned {formatInr(note.revenueMinor)}
-                        {note.viaBundle > 0 && ` · ${note.viaBundle} sold in bundles (not in earned)`}
-                      </p>
-                    )}
-                  </li>
-                );
-              })}
+                      )}
+                    </span>
+                    <span className="shrink-0 text-right text-xs tabular-nums text-muted-foreground">
+                      <span className="text-sm font-medium text-foreground">{note.sold} sold</span>
+                      {note.expectedMore > 0 ? ` · +${note.expectedMore}` : ''}
+                      {!compact && note.expectedMore > 0 && (
+                        <span className="block">+{formatInr(note.expectedMoreMinor)} expected</span>
+                      )}
+                    </span>
+                  </div>
+                  <StackBar
+                    className="mt-1.5"
+                    max={max}
+                    segments={[
+                      { value: note.sold, className: POSITIVE, label: 'Sold' },
+                      { value: note.expectedMore, className: EXPECTED, label: 'Expected more' },
+                    ]}
+                  />
+                </li>
+              ))}
             </ol>
-            {compact && notes.length > COMPACT_SHOWN && (
-              <p className="text-xs text-muted-foreground">
-                Latest {COMPACT_SHOWN} of {notes.length} paid notes.
-              </p>
-            )}
+            <p className="text-xs text-muted-foreground">
+              {compact && notes.length > COMPACT_SHOWN ? `Latest ${COMPACT_SHOWN} of ${notes.length} paid notes. ` : ''}
+              {rateSentence(sales)}
+            </p>
             {!compact && notes.length > NOTES_SHOWN && (
               <button
                 type="button"
