@@ -1,12 +1,15 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState, useTransition } from 'react';
+import { useRouter } from 'next/navigation';
+import { toast } from 'sonner';
 import Link from 'next/link';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { formatInr } from '@/lib/commerce/money';
 import { cn, pluralize } from '@/lib/utils';
-import type { CustomerInsights, ConsideringRow, NoteSales } from '@/lib/commerce/customers';
+import type { CustomerInsights, ConsideringRow, NoteSales, SubjectForecast } from '@/lib/commerce/customers';
+import { setSubjectForecastAction } from '@/app/admin/_actions/forecast';
 
 /**
  * The charts in the Customers section of the Sales page. They are plain HTML bars rather than an SVG chart: every row carries its
@@ -118,13 +121,13 @@ export function ConsideringCard({
 }
 
 // ---------------------------------------------------------------------------
-// 2. Sales per note: sold, and expected from existing customers
+// 2. Sales per note: sold, studying, and expected from existing customers
 // ---------------------------------------------------------------------------
 
 const NOTES_SHOWN = 10;
 const COMPACT_SHOWN = 5;
 
-/** "1 customer bought another note 3 times out of 7 chances (43%)" — or the assumption in use. */
+/** "Buy-again rate 43%: …" — or the assumption in use. */
 function rateSentence(sales: NoteSales): string {
   if (sales.customers === 0) return 'No customers yet, so no further sales are expected.';
   if (sales.rate === null) {
@@ -133,10 +136,72 @@ function rateSentence(sales: NoteSales): string {
   return `Buy-again rate ${Math.round(sales.rate * 100)}%: after their first purchase, customers bought ${sales.boughtAgain} of the ${pluralize(sales.chances, 'other note')} open to them for over a week.`;
 }
 
+/** One checkbox per subject: predictions on or off (off once its exam is over). */
+function SubjectForecastToggles({ subjects }: { subjects: SubjectForecast[] }) {
+  const router = useRouter();
+  const [, startTransition] = useTransition();
+  // The tick moves at once; the page's figures follow when the refresh lands. A failed save
+  // puts the tick back. Cleared whenever fresh figures arrive from the server.
+  const [shown, setShown] = useState<Record<string, boolean>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+  useEffect(() => setShown({}), [subjects]);
+
+  function toggle(subject: SubjectForecast, enabled: boolean) {
+    setBusy(subject.id);
+    setShown((current) => ({ ...current, [subject.id]: !enabled }));
+    startTransition(async () => {
+      const result = await setSubjectForecastAction(subject.id, enabled);
+      if (result.ok) {
+        toast.success(result.message ?? 'Saved.');
+        router.refresh();
+      } else {
+        toast.error(result.error);
+        setShown((current) => {
+          const next = { ...current };
+          delete next[subject.id];
+          return next;
+        });
+      }
+      setBusy(null);
+    });
+  }
+
+  return (
+    <fieldset className="rounded-md border border-border p-3">
+      <legend className="px-1 text-xs font-medium text-muted-foreground">Predict sales for</legend>
+      <ul className="space-y-2">
+        {subjects.map((entry) => {
+          const subject = { ...entry, paused: shown[entry.id] ?? entry.paused };
+          return (
+            <li key={subject.id}>
+              <label className="flex cursor-pointer items-start gap-2.5 text-sm">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 size-4 accent-[hsl(var(--primary))]"
+                  checked={!subject.paused}
+                  disabled={busy === subject.id}
+                  onChange={(event) => toggle(subject, event.target.checked)}
+                />
+                <span className="min-w-0">
+                  {subject.name}
+                  <span className="block text-xs text-muted-foreground">
+                    {subject.paused ? 'Off · nothing more expected from its notes' : pluralize(subject.notes, 'paid note')}
+                  </span>
+                </span>
+              </label>
+            </li>
+          );
+        })}
+      </ul>
+      <p className="mt-2 text-xs text-muted-foreground">Untick a subject once its exam is over. Its sales still count.</p>
+    </fieldset>
+  );
+}
+
 /**
- * Each paid note: how many have sold, and how many more existing customers are expected to buy
- * (customers who don't own it × the buy-again rate). `compact` is the Overview's version: the five
- * newest notes, one line each, and a link to the Sales page.
+ * Each paid note: how many bought it, how many of them are studying it, and how many more existing
+ * customers are expected to buy it (customers who don't own it × the buy-again rate). `compact` is the
+ * Overview's version: the five newest notes and a link to the Sales page, without the subject toggles.
  */
 export function NoteSalesCard({
   sales,
@@ -165,7 +230,7 @@ export function NoteSalesCard({
           )}
         </div>
         <CardDescription className="mt-1.5">
-          Sold so far, and how many more of your existing customers are expected to buy each note.
+          Who bought each note, how many of them are studying it, and how many more customers are expected to buy it.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -176,7 +241,8 @@ export function NoteSalesCard({
             <p className="text-sm">
               <span className="font-medium tabular-nums">{sales.soldTotal} sold</span>
               <span className="text-muted-foreground">
-                {' '}· {sales.expectedMoreTotal} more expected ({formatInr(sales.expectedMoreMinor)}) · {pluralize(sales.customers, 'customer')}
+                {' '}· {sales.studyingTotal} studying · {sales.expectedMoreTotal} more expected ({formatInr(sales.expectedMoreMinor)}) ·{' '}
+                {pluralize(sales.customers, 'customer')}
               </span>
             </p>
             <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
@@ -203,8 +269,8 @@ export function NoteSalesCard({
                     </span>
                     <span className="shrink-0 text-right text-xs tabular-nums text-muted-foreground">
                       <span className="text-sm font-medium text-foreground">{note.sold} sold</span>
-                      {note.expectedMore > 0 ? ` · +${note.expectedMore}` : ''}
-                      {!compact && note.expectedMore > 0 && (
+                      {note.paused ? ' · predictions off' : note.expectedMore > 0 ? ` · +${note.expectedMore}` : ''}
+                      {!compact && !note.paused && note.expectedMore > 0 && (
                         <span className="block">+{formatInr(note.expectedMoreMinor)} expected</span>
                       )}
                     </span>
@@ -217,6 +283,12 @@ export function NoteSalesCard({
                       { value: note.expectedMore, className: EXPECTED, label: 'Expected more' },
                     ]}
                   />
+                  {note.sold > 0 && (
+                    <p className="mt-1 text-xs tabular-nums text-muted-foreground">
+                      {note.studying} of {note.sold} {note.sold === 1 ? 'buyer has' : 'buyers have'} opened it since buying (
+                      {Math.round((note.studying / note.sold) * 100)}%)
+                    </p>
+                  )}
                 </li>
               ))}
             </ol>
@@ -233,6 +305,7 @@ export function NoteSalesCard({
                 {all ? 'Show the latest 10' : `Show all ${notes.length} notes`}
               </button>
             )}
+            {!compact && sales.subjects.length > 0 && <SubjectForecastToggles subjects={sales.subjects} />}
           </>
         )}
       </CardContent>

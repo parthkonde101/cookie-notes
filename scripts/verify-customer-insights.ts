@@ -55,6 +55,7 @@ const equal = (name: string, actual: unknown, expected: unknown) =>
 const section = (title: string) => console.log(`\n\x1b[1m${title}\x1b[0m`);
 
 async function cleanup() {
+  await prisma.setting.deleteMany({ where: { key: 'sales.forecast.pausedSubjects' } });
   // Orders keep the buyer's email after the account goes (userId is SET NULL), so they go first.
   await prisma.order.deleteMany({ where: { customerEmail: { startsWith: `${PREFIX}+` } } });
   await prisma.auditLog.deleteMany({ where: { targetLabel: { startsWith: TAG } } });
@@ -218,7 +219,19 @@ async function main() {
   await order(H, 'PAID', ago(50), { note: n1 });
   await order(H, 'PAID', ago(40), { note: n2 });
 
-  const { customerInsights, noteSales, projectNoteSales } = await import('../src/lib/commerce/customers');
+  // Reading: A opened N1 and N2 after buying them; C opened N1 after buying it; B opened N1 only
+  // BEFORE buying it (does not count); D opened N2, which was refunded (does not count).
+  await prisma.noteView.createMany({
+    data: [
+      { userId: A.id, noteId: n1.id, startedAt: ago(50) },
+      { userId: A.id, noteId: n2.id, startedAt: ago(30) },
+      { userId: C.id, noteId: n1.id, startedAt: ago(40) },
+      { userId: B.id, noteId: n1.id, startedAt: ago(52) },
+      { userId: D.id, noteId: n2.id, startedAt: ago(15) },
+    ],
+  });
+
+  const { customerInsights, noteSales, projectNoteSales, PAUSED_SUBJECTS_SETTING } = await import('../src/lib/commerce/customers');
 
   // ---------------------------------------------------------------------------
   section('1. Customer counts');
@@ -279,10 +292,30 @@ async function main() {
   equal('expected money in total: ₹29 + ₹39 + ₹98 = ₹166', sales.expectedMoreMinor, 16600);
   equal('the total is exactly the sum of the rows', sales.expectedMoreMinor, sales.notes.reduce((sum, r) => sum + r.expectedMoreMinor, 0));
   check('sold + candidates = customers on every row', sales.notes.every((r) => r.sold + r.candidates === sales.customers));
+  equal('N1 studying: A and C (B only opened it before buying)', row(n1).studying, 2);
+  equal('N2 studying: A (refunded D does not count)', row(n2).studying, 1);
+  equal('N3 studying: nobody', row(n3).studying, 0);
+  equal('studying in total: 3', sales.studyingTotal, 3);
+  check('studying never exceeds sold', sales.notes.every((r) => r.studying <= r.sold));
+  equal('one subject listed, predictions on', JSON.stringify(sales.subjects.map((x) => [x.notes, x.paused])), '[[4,false]]');
+
+  // Switch the subject's predictions off: nothing more is expected, sales still count.
+  await prisma.setting.upsert({
+    where: { key: PAUSED_SUBJECTS_SETTING },
+    create: { key: PAUSED_SUBJECTS_SETTING, value: [subject.id] },
+    update: { value: [subject.id] },
+  });
+  const paused = await noteSales(now);
+  equal('paused: nothing more expected', paused.expectedMoreMinor, 0);
+  check('paused: every note marked', paused.notes.every((r) => r.paused && r.expectedMore === 0));
+  equal('paused: sold unchanged', paused.soldTotal, 9);
+  equal('paused: subject shown as off', paused.subjects[0]?.paused, true);
+  await prisma.setting.delete({ where: { key: PAUSED_SUBJECTS_SETTING } });
+  equal('switched back on: ₹166 expected again', (await noteSales(now)).expectedMoreMinor, 16600);
 
   section('4. The projection on its own');
   const day = (d: number) => ago(d);
-  const p = (id: string, price: number, released: number) => ({ id, title: id, subject: 's', priceMinor: price, released: day(released) });
+  const p = (id: string, price: number, released: number, subjectId = 's') => ({ id, title: id, subjectId, subject: subjectId, priceMinor: price, released: day(released) });
   const own = (userId: string, noteId: string, orderId: string, paid: number) => ({ userId, noteId, orderId, paidAt: day(paid) });
 
   // Your data today: one customer bought Unit 1 24 days ago; Units 2, 4, 5 were on sale before that.
@@ -302,6 +335,21 @@ async function main() {
 
   const sameDay = projectNoteSales([p('X', 1900, 60), p('Y', 1900, 60)], [own('u', 'X', 'o1', 30), own('u', 'Y', 'o2', 10)], now);
   equal('a second order later counts as buying again: 1 of 1', sameDay.rate, 1);
+
+  // Two subjects. u1 and u2 arrived through X (subject s1), u1 later bought Y (s2); u3 arrived through Y.
+  const twoSubjects = [p('X', 1900, 60, 's1'), p('Y', 2900, 60, 's2')];
+  const twoOwners = [own('u1', 'X', 'o1', 40), own('u1', 'Y', 'o2', 20), own('u2', 'X', 'o3', 40), own('u3', 'Y', 'o4', 40)];
+  const both = projectNoteSales(twoSubjects, twoOwners, now);
+  // u1: Y bought (1/1) · u2: Y not (0/1) · u3: X not (0/1) → 1/3. Y: u2 → round(0.33) = 0
+  check('both on: rate 1/3', both.rate !== null && Math.abs(both.rate - 1 / 3) < 1e-9, String(both.rate));
+  const s1Off = projectNoteSales(twoSubjects, twoOwners, now, { pausedSubjects: ['s1'] });
+  // s1's note X is left out of the rate: u1 1/1, u2 0/1 → 1/2. Y: u2 → round(0.5) = 1
+  check('s1 off: X leaves the rate, which becomes 1/2', s1Off.rate === 0.5, String(s1Off.rate));
+  equal('s1 off: X expects nothing', s1Off.notes.find((r) => r.noteId === 'X')!.expectedMore, 0);
+  equal('s1 off: Y expects 1 (u2)', s1Off.notes.find((r) => r.noteId === 'Y')!.expectedMore, 1);
+  equal('s1 off: X still shows its 2 sales', s1Off.notes.find((r) => r.noteId === 'X')!.sold, 2);
+  const studied = projectNoteSales(twoSubjects, twoOwners, now, { readers: [{ userId: 'u1', noteId: 'X' }, { userId: 'u9', noteId: 'X' }] });
+  equal('a reader who does not own the note is not counted as studying', studied.notes.find((r) => r.noteId === 'X')!.studying, 1);
 
   const none = projectNoteSales([p('X', 1900, 60)], [], now);
   equal('no customers: nothing expected', none.expectedMoreTotal, 0);

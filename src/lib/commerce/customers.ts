@@ -187,6 +187,10 @@ export interface NoteSalesRow {
   priceMinor: number;
   /** Students who own it now through a purchase that was not refunded (alone or in a bundle). */
   sold: number;
+  /** …of whom have opened it at least once since buying it. */
+  studying: number;
+  /** The note's subject has predictions switched off: nothing further is expected from it. */
+  paused: boolean;
   /** Customers who do not own it yet. */
   candidates: number;
   /** round(candidates × buy-again rate): further sales expected from existing customers. */
@@ -195,8 +199,17 @@ export interface NoteSalesRow {
   expectedMoreMinor: number;
 }
 
+export interface SubjectForecast {
+  id: string;
+  name: string;
+  notes: number;
+  paused: boolean;
+}
+
 export interface NoteSales {
   notes: NoteSalesRow[];
+  /** Subjects that have paid notes on sale, with whether their predictions are switched off. */
+  subjects: SubjectForecast[];
   /** Students who own at least one note through a purchase that was not refunded. */
   customers: number;
   /** Times a customer bought another paid note after their first order… */
@@ -208,6 +221,7 @@ export interface NoteSales {
   /** The rate the estimate used: `rate`, or 1 (every customer buys) while there is no history. */
   rateUsed: number;
   soldTotal: number;
+  studyingTotal: number;
   expectedMoreTotal: number;
   expectedMoreMinor: number;
 }
@@ -215,6 +229,7 @@ export interface NoteSales {
 export interface PaidNoteInput {
   id: string;
   title: string;
+  subjectId: string;
   subject: string;
   priceMinor: number;
   released: Date;
@@ -225,6 +240,13 @@ export interface OwnershipInput {
   noteId: string;
   orderId: string;
   paidAt: Date;
+}
+
+export interface ProjectionOptions {
+  /** Subjects whose notes expect no further sales (the exam is over). */
+  pausedSubjects?: Iterable<string>;
+  /** Owners who opened the note since buying it: (userId, noteId) pairs. */
+  readers?: { userId: string; noteId: string }[];
 }
 
 /**
@@ -241,9 +263,21 @@ export interface OwnershipInput {
  *                 customer is assumed to buy each note they do not own (rate 100%).
  *   Expected more  for each paid note: round(customers who do not own it × rate). Its money is
  *                 that × the note's price. Totals are the sums of the rows, so they add up.
+ *   Paused subject  an admin switched its predictions off (its exam is over). Its notes expect
+ *                 nothing more, and they are left out of the buy-again rate too — students not
+ *                 buying a note whose exam has passed says nothing about the notes still selling.
+ *                 Their sales still count in "sold".
+ *   Studying      buyers who have opened the note at least once since buying it.
  */
-export function projectNoteSales(paidNotes: PaidNoteInput[], ownership: OwnershipInput[], now: Date = new Date()): NoteSales {
+export function projectNoteSales(
+  paidNotes: PaidNoteInput[],
+  ownership: OwnershipInput[],
+  now: Date = new Date(),
+  options: ProjectionOptions = {},
+): NoteSales {
   const settledBefore = now.getTime() - LOST_AFTER_DAYS * 86_400_000;
+  const paused = new Set(options.pausedSubjects ?? []);
+  const reading = new Set((options.readers ?? []).map((pair) => `${pair.userId}|${pair.noteId}`));
 
   // Each customer's first order and every note they own.
   const byCustomer = new Map<string, { firstOrder: string; firstPaid: number; owned: Set<string>; firstNotes: Set<string> }>();
@@ -269,6 +303,7 @@ export function projectNoteSales(paidNotes: PaidNoteInput[], ownership: Ownershi
   let chances = 0;
   for (const entry of byCustomer.values()) {
     for (const note of paidNotes) {
+      if (paused.has(note.subjectId)) continue;
       if (entry.firstNotes.has(note.id)) continue;
       if (entry.owned.has(note.id)) {
         boughtAgain += 1;
@@ -287,9 +322,15 @@ export function projectNoteSales(paidNotes: PaidNoteInput[], ownership: Ownershi
     .sort((x, y) => y.released.getTime() - x.released.getTime() || x.title.localeCompare(y.title))
     .map((note) => {
       let sold = 0;
-      for (const entry of byCustomer.values()) if (entry.owned.has(note.id)) sold += 1;
+      let studying = 0;
+      for (const [userId, entry] of byCustomer) {
+        if (!entry.owned.has(note.id)) continue;
+        sold += 1;
+        if (reading.has(`${userId}|${note.id}`)) studying += 1;
+      }
       const candidates = customers - sold;
-      const expectedMore = Math.round(candidates * rateUsed);
+      const isPaused = paused.has(note.subjectId);
+      const expectedMore = isPaused ? 0 : Math.round(candidates * rateUsed);
       return {
         noteId: note.id,
         title: note.title,
@@ -297,31 +338,50 @@ export function projectNoteSales(paidNotes: PaidNoteInput[], ownership: Ownershi
         releasedAt: note.released.toISOString(),
         priceMinor: note.priceMinor,
         sold,
+        studying,
+        paused: isPaused,
         candidates,
         expectedMore,
         expectedMoreMinor: expectedMore * note.priceMinor,
       };
     });
 
+  const subjects = new Map<string, SubjectForecast>();
+  for (const note of paidNotes) {
+    const subject = subjects.get(note.subjectId) ?? { id: note.subjectId, name: note.subject, notes: 0, paused: paused.has(note.subjectId) };
+    subject.notes += 1;
+    subjects.set(note.subjectId, subject);
+  }
+
   return {
     notes,
+    subjects: [...subjects.values()].sort((x, y) => x.name.localeCompare(y.name)),
     customers,
     boughtAgain,
     chances,
     rate,
     rateUsed,
     soldTotal: notes.reduce((sum, row) => sum + row.sold, 0),
+    studyingTotal: notes.reduce((sum, row) => sum + row.studying, 0),
     expectedMoreTotal: notes.reduce((sum, row) => sum + row.expectedMore, 0),
     expectedMoreMinor: notes.reduce((sum, row) => sum + row.expectedMoreMinor, 0),
   };
 }
 
-/** Every paid note on sale, newest first, with what it sold and what it is still expected to sell. */
+/** Where the subjects with predictions switched off are kept (the `settings` table). */
+export const PAUSED_SUBJECTS_SETTING = 'sales.forecast.pausedSubjects';
+
+export async function pausedForecastSubjects(): Promise<string[]> {
+  const row = await prisma.setting.findUnique({ where: { key: PAUSED_SUBJECTS_SETTING } });
+  return Array.isArray(row?.value) ? row.value.filter((id): id is string => typeof id === 'string') : [];
+}
+
+/** Every paid note on sale, newest first, with what it sold, who is studying it, and what it is still expected to sell. */
 export async function noteSales(now: Date = new Date()): Promise<NoteSales> {
-  const [notes, ownership] = await Promise.all([
-    prisma.$queryRawUnsafe<{ id: string; title: string; subject: string; price: number; released: Date }[]>(
+  const [notes, ownership, readers, pausedSubjects] = await Promise.all([
+    prisma.$queryRawUnsafe<{ id: string; title: string; subject_id: string; subject: string; price: number; released: Date }[]>(
       `
-      SELECT n.id, n.title, s.name AS subject, n."priceMinor" AS price, ${RELEASED} AS released
+      SELECT n.id, n.title, s.id AS subject_id, s.name AS subject, n."priceMinor" AS price, ${RELEASED} AS released
       FROM notes n JOIN subjects s ON s.id = n."subjectId"
       WHERE n."isPaid" = true AND n.status = 'PUBLISHED'
       `,
@@ -337,10 +397,28 @@ export async function noteSales(now: Date = new Date()): Promise<NoteSales> {
       WHERE g."revokedAt" IS NULL AND o.status IN ${SALE} AND o."paidAt" IS NOT NULL
       `,
     ),
+    // Owners who have opened the note since they bought it.
+    prisma.$queryRawUnsafe<{ user_id: string; note_id: string }[]>(
+      `
+      SELECT DISTINCT g."userId" AS user_id, g."noteId" AS note_id
+      FROM purchase_grants g
+      JOIN note_views v ON v."userId" = g."userId" AND v."noteId" = g."noteId" AND v."startedAt" >= g."grantedAt"
+      WHERE g."revokedAt" IS NULL
+      `,
+    ),
+    pausedForecastSubjects(),
   ]);
   return projectNoteSales(
-    notes.map((note) => ({ id: note.id, title: note.title, subject: note.subject, priceMinor: Number(note.price), released: note.released })),
+    notes.map((note) => ({
+      id: note.id,
+      title: note.title,
+      subjectId: note.subject_id,
+      subject: note.subject,
+      priceMinor: Number(note.price),
+      released: note.released,
+    })),
     ownership.map((row) => ({ userId: row.user_id, noteId: row.note_id, orderId: row.order_id, paidAt: row.paid_at })),
     now,
+    { pausedSubjects, readers: readers.map((row) => ({ userId: row.user_id, noteId: row.note_id })) },
   );
 }
