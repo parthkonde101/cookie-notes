@@ -404,7 +404,14 @@ export async function getSessionState(options: { touch?: boolean } = {}): Promis
 
 export async function touchSession(sessionId: string, userId: string): Promise<void> {
   const now = new Date();
-  await prisma.$transaction([
+  // Two independent single-statement writes, deliberately NOT a transaction.
+  // This runs fire-and-forget on most requests, and on Vercel the instance can
+  // be frozen right after the response is sent. A frozen open transaction kept
+  // row locks on the session and user rows for minutes, so every other request
+  // for that student (heartbeat, reading events, opening a note) queued behind
+  // it until it timed out. Each statement here commits on its own and holds a
+  // lock only while it runs; the two timestamps need no atomicity.
+  await Promise.all([
     prisma.session.updateMany({
       where: { id: sessionId, status: 'ACTIVE' },
       data: { lastActivityAt: now },
