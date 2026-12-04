@@ -101,6 +101,10 @@ export function NoteViewer({
   // same scale and the reader never has pages of two different sizes.
   const [zoomIndex, setZoomIndex] = useState(DEFAULT_ZOOM_INDEX);
   const [obscured, setObscured] = useState(false);
+  // Raised when a screenshot shortcut is starting; stays up until the reader
+  // chooses to continue. See the content-protection effect below.
+  const [shielded, setShielded] = useState(false);
+  const shieldedRef = useRef(false);
   const [identity, setIdentity] = useState<WatermarkIdentity | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
@@ -364,6 +368,29 @@ export function NoteViewer({
   useEffect(() => {
     const stop = (event: Event) => event.preventDefault();
 
+    /**
+     * Hide the pages before a screenshot shortcut completes.
+     *
+     * The operating system takes Cmd+Shift+3/4/5 (macOS) and Win+Shift+S
+     * (Windows) itself, so the final key often never reaches the page. But
+     * every one of those shortcuts starts with two modifiers held together,
+     * and the browser does see those. Hiding the pages at that moment means
+     * the capture finds a blank reader.
+     *
+     * The attribute is set directly on the DOM rather than through state so
+     * the pages disappear on the next paint, without waiting for a render.
+     * It stays up until the reader clicks Continue: Cmd+Shift+4 releases the
+     * keys before the area is dragged out, and that drag goes to the
+     * operating system, not to this page.
+     */
+    const raiseShield = (signal: string) => {
+      containerRef.current?.setAttribute('data-shield', 'on');
+      if (shieldedRef.current) return;
+      shieldedRef.current = true;
+      setShielded(true);
+      flagSuspicious(signal);
+    };
+
     const onKeyDown = (event: KeyboardEvent) => {
       const meta = event.ctrlKey || event.metaKey;
 
@@ -371,11 +398,25 @@ export function NoteViewer({
         event.preventDefault();
         flagSuspicious(event.key.toLowerCase() === 'p' ? 'print_shortcut' : 'save_shortcut');
       }
-      // macOS screenshot shortcuts and the Windows PrintScreen key. These cannot
-      // be blocked — we only note that they happened.
-      if (event.key === 'PrintScreen' || (event.metaKey && event.shiftKey && /[34565]/.test(event.key))) {
+
+      // Cmd (macOS) or the Windows key, together with Shift, in either order.
+      // Older Firefox on Windows names the Windows key 'OS'.
+      const commandHeld = event.metaKey || event.key === 'Meta' || event.key === 'OS';
+      const shiftHeld = event.shiftKey || event.key === 'Shift';
+      if (commandHeld && shiftHeld) raiseShield('screenshot_keys');
+
+      // When the final key does arrive, `event.key` is the shifted symbol
+      // ('#', '$', '%' on a US Mac keyboard), so match the physical key.
+      if (commandHeld && shiftHeld && /^Digit[3-6]$|^KeyS$/.test(event.code)) {
         flagSuspicious('screenshot_shortcut');
       }
+    };
+
+    // Windows captures PrintScreen before the page hears it, and some browsers
+    // only report it on release. Too late for this capture, but it hides the
+    // page from the next one.
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === 'PrintScreen') raiseShield('print_screen');
     };
 
     const onBeforePrint = () => flagSuspicious('print_dialog');
@@ -390,6 +431,7 @@ export function NoteViewer({
     document.addEventListener('selectstart', stop);
     document.addEventListener('dragstart', stop);
     document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('keyup', onKeyUp);
     window.addEventListener('beforeprint', onBeforePrint);
     document.addEventListener('visibilitychange', onVisibility);
 
@@ -398,10 +440,17 @@ export function NoteViewer({
       document.removeEventListener('selectstart', stop);
       document.removeEventListener('dragstart', stop);
       document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('beforeprint', onBeforePrint);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [flagSuspicious]);
+
+  const lowerShield = useCallback(() => {
+    containerRef.current?.removeAttribute('data-shield');
+    shieldedRef.current = false;
+    setShielded(false);
+  }, []);
 
   // --- navigation ----------------------------------------------------------
 
@@ -560,6 +609,29 @@ export function NoteViewer({
             <div className="flex items-center gap-2 rounded-md border border-border bg-card px-4 py-3 text-sm">
               <ShieldCheck className="size-4 text-primary" />
               Content hidden while this window is not in focus
+            </div>
+          </div>
+        )}
+
+        {/* Screenshot shield: fully opaque, so a capture shows nothing. */}
+        {shielded && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="screenshot-shield-title"
+            className="fixed inset-0 z-40 flex items-center justify-center bg-background px-4"
+          >
+            <div className="flex max-w-sm flex-col items-center gap-3 rounded-lg border border-border bg-card px-6 py-5 text-center">
+              <ShieldCheck className="size-5 text-primary" />
+              <p id="screenshot-shield-title" className="text-sm font-medium">
+                Screenshots are Prohibited
+              </p>
+              <p className="text-xs text-muted-foreground">
+                This page is protected by Cookie Notes.
+              </p>
+              <Button size="sm" onClick={lowerShield} autoFocus>
+                Continue reading
+              </Button>
             </div>
           </div>
         )}

@@ -332,6 +332,16 @@
     -webkit-user-drag: none;
     user-drag: none;
   }
+
+  /*
+   * Screenshot shield. The reader sets `data-shield` straight on the DOM the
+   * moment Cmd+Shift / Win+Shift goes down, so the pages vanish on the very
+   * next paint — before React renders the covering panel, and before the
+   * final 3/4/5/S key reaches the operating system.
+   */
+  .protected-content[data-shield='on'] canvas {
+    visibility: hidden !important;
+  }
 }
 
 @media print {
