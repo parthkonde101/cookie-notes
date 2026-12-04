@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
-import { ArrowLeft, KeyRound, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, Camera, KeyRound, ShieldCheck } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -22,6 +22,7 @@ import {
 import { revokeAccessAction } from '@/app/admin/_actions/access';
 import { prisma } from '@/lib/prisma';
 import { accountReference } from '@/lib/access/account-reference';
+import { recentScreenshotAttempts } from '@/lib/access/screenshot-attempts';
 import { requireAdmin } from '@/lib/auth/guards';
 import { entitledNoteFilter, isPreviewMode } from '@/lib/access/entitlements';
 import { describeDevice } from '@/lib/request';
@@ -63,7 +64,7 @@ export default async function AdminUserPage({ params }: { params: Promise<{ id: 
 
   const entitledFilter = await entitledNoteFilter(user.id);
 
-  const [events, catalog, labels, reachableNotes] = await Promise.all([
+  const [events, catalog, labels, reachableNotes, screenshots] = await Promise.all([
     prisma.activityEvent.findMany({
       where: { userId: id },
       orderBy: { createdAt: 'desc' },
@@ -73,6 +74,7 @@ export default async function AdminUserPage({ params }: { params: Promise<{ id: 
     loadCatalogTree(),
     resolveEntitlementLabels(user.entitlements),
     prisma.note.count({ where: entitledFilter }),
+    recentScreenshotAttempts(id),
   ]);
 
   const now = new Date();
@@ -94,6 +96,11 @@ export default async function AdminUserPage({ params }: { params: Promise<{ id: 
               {user.status.toLowerCase()}
             </Badge>
             {user.role === 'ADMIN' && <Badge>admin</Badge>}
+            {screenshots.total > 0 && (
+              <Badge variant="destructive">
+                {pluralize(screenshots.total, 'screenshot attempt')}
+              </Badge>
+            )}
           </span>
         }
         description={`${user.email} · PDF code ${accountReference(user.id)} · joined ${formatDateTime(user.createdAt)} · ${user._count.noteViews} reading sessions`}
@@ -140,6 +147,57 @@ export default async function AdminUserPage({ params }: { params: Promise<{ id: 
           </>
         }
       />
+
+      {/* ---- Screenshot attempts: only shown when there are some ---------- */}
+      {screenshots.total > 0 && (
+        <Card className="mt-6 border-destructive/30">
+          <CardHeader className="pb-3">
+            <CardTitle className="flex items-center gap-2">
+              <Camera className="size-4 text-destructive" />
+              Screenshot attempts
+            </CardTitle>
+            <CardDescription>
+              Times the reader hid a note because screenshot keys were pressed. These are
+              attempts, not proof: Cmd/Win + Shift is also used by some ordinary shortcuts, and a
+              phone camera is never detected.
+              {screenshots.total > screenshots.attempts.length &&
+                ` Showing the latest ${screenshots.attempts.length} of ${screenshots.total}.`}
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <ol className="text-sm">
+              {screenshots.attempts.map((attempt) => (
+                <li
+                  key={attempt.id}
+                  className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-b border-border/60 py-2 last:border-0"
+                >
+                  <span className="min-w-0">
+                    {attempt.noteId ? (
+                      <Link
+                        href={`/admin/notes/${attempt.noteId}`}
+                        className="font-medium hover:text-primary"
+                      >
+                        {attempt.noteTitle ?? 'Note'}
+                      </Link>
+                    ) : (
+                      <span className="text-muted-foreground">Deleted note</span>
+                    )}
+                    <span className="block text-xs text-muted-foreground">
+                      {attempt.keys} · {attempt.platform}
+                    </span>
+                  </span>
+                  <span
+                    className="shrink-0 text-xs text-muted-foreground"
+                    title={formatDateTime(attempt.createdAt)}
+                  >
+                    {relativeTime(attempt.createdAt)}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          </CardContent>
+        </Card>
+      )}
 
       {/* ---- Access: the centre of this page ------------------------------ */}
       <Card className="mt-6 border-primary/25">

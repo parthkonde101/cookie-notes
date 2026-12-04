@@ -39,6 +39,7 @@ export default async function PyqPage({ params }: { params: Promise<{ id: string
   return (
     <NoteViewer
       apiBase="/api/pyqs"
+      screenshotShield={false}
       noteId={pyq.id}
       title={pyq.label ? `${pyq.year} — ${pyq.label}` : `${pyq.year} paper`}
       subtitle={subtitle}

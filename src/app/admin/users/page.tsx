@@ -13,6 +13,10 @@ import { StatCard } from '@/components/admin/stat-card';
 import { createUserAction } from '@/app/admin/_actions/users';
 import { env } from '@/lib/env';
 import { accountReference, userIdsForReference } from '@/lib/access/account-reference';
+import {
+  screenshotSummaries,
+  usersWithScreenshotAttempts,
+} from '@/lib/access/screenshot-attempts';
 import { prisma } from '@/lib/prisma';
 import { requireAdmin } from '@/lib/auth/guards';
 import { liveCutoff } from '@/lib/auth/session';
@@ -31,10 +35,10 @@ const PAGE_SIZE = 25;
 export default async function AdminUsersPage({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string; status?: string; role?: string; page?: string }>;
+  searchParams: Promise<{ q?: string; status?: string; role?: string; flag?: string; page?: string }>;
 }) {
   await requireAdmin('/admin/users');
-  const { q, status, role, page: pageParam } = await searchParams;
+  const { q, status, role, flag, page: pageParam } = await searchParams;
 
   const query = (q ?? '').trim();
   const page = Math.max(1, Number(pageParam) || 1);
@@ -43,7 +47,11 @@ export default async function AdminUsersPage({
   // it was printed for — typed, or pasted with the rest of the footer line.
   const referenced = await userIdsForReference(query);
 
+  const screenshotsOnly = flag === 'screenshots';
+  const flagged = screenshotsOnly ? await usersWithScreenshotAttempts() : [];
+
   const where: Prisma.UserWhereInput = {
+    ...(screenshotsOnly ? { id: { in: flagged } } : {}),
     ...(query
       ? {
           OR: [
@@ -95,6 +103,9 @@ export default async function AdminUsersPage({
     distinct: ['userId'],
   });
   const live = new Set(liveRows.map((row) => row.userId));
+
+  // Screenshot attempts for this page of users, in one query.
+  const screenshots = await screenshotSummaries(users.map((user) => user.id));
 
   // How far the college-email migration has got. Counts only — no addresses,
   // no names, nothing about who is behind the numbers.
@@ -159,6 +170,10 @@ export default async function AdminUsersPage({
               <option value="all">All roles</option>
               <option value="STUDENT">Students</option>
               <option value="ADMIN">Admins</option>
+            </Select>
+            <Select name="flag" defaultValue={screenshotsOnly ? 'screenshots' : 'all'} wrapperClassName="w-auto">
+              <option value="all">All activity</option>
+              <option value="screenshots">Screenshot attempts</option>
             </Select>
             <Button type="submit" variant="outline">
               Filter
@@ -226,6 +241,15 @@ export default async function AdminUsersPage({
                               env.verification.required && <Badge variant="warning">needs email</Badge>
                             ))}
                           {live.has(user.id) && <Badge variant="secondary">online</Badge>}
+                          {screenshots.has(user.id) && (
+                            <Badge
+                              variant="destructive"
+                              className="whitespace-nowrap"
+                              title={`Screenshot attempts · last ${relativeTime(screenshots.get(user.id)!.lastAt)}`}
+                            >
+                              {screenshots.get(user.id)!.count} SS
+                            </Badge>
+                          )}
                         </div>
                       </TableCell>
 
@@ -257,13 +281,13 @@ export default async function AdminUsersPage({
           {pageCount > 1 && (
             <nav className="flex items-center justify-between gap-3">
               <Button asChild variant="outline" size="sm" disabled={page <= 1}>
-                <Link href={buildHref({ q: query, status, role, page: page - 1 })}>Previous</Link>
+                <Link href={buildHref({ q: query, status, role, flag, page: page - 1 })}>Previous</Link>
               </Button>
               <span className="text-sm text-muted-foreground">
                 Page {page} of {pageCount}
               </span>
               <Button asChild variant="outline" size="sm" disabled={page >= pageCount}>
-                <Link href={buildHref({ q: query, status, role, page: page + 1 })}>Next</Link>
+                <Link href={buildHref({ q: query, status, role, flag, page: page + 1 })}>Next</Link>
               </Button>
             </nav>
           )}
@@ -308,11 +332,18 @@ export default async function AdminUsersPage({
   );
 }
 
-function buildHref(params: { q?: string; status?: string; role?: string; page: number }) {
+function buildHref(params: {
+  q?: string;
+  status?: string;
+  role?: string;
+  flag?: string;
+  page: number;
+}) {
   const search = new URLSearchParams();
   if (params.q) search.set('q', params.q);
   if (params.status) search.set('status', params.status);
   if (params.role) search.set('role', params.role);
+  if (params.flag) search.set('flag', params.flag);
   search.set('page', String(params.page));
   return `/admin/users?${search.toString()}`;
 }

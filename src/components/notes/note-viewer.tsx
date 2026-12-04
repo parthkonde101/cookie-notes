@@ -36,6 +36,11 @@ interface ViewerProps {
    * stays silent, so no events endpoint is called for them.
    */
   apiBase?: '/api/notes' | '/api/pyqs';
+  /**
+   * Hide the page and show the "Screenshots are Prohibited" panel when a
+   * screenshot shortcut is used. On for notes; past papers turn it off.
+   */
+  screenshotShield?: boolean;
 }
 
 interface OpenResponse {
@@ -89,6 +94,7 @@ export function NoteViewer({
   subtitle,
   backHref,
   apiBase = '/api/notes',
+  screenshotShield = true,
 }: ViewerProps) {
   const [status, setStatus] = useState<Status>('loading');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -383,7 +389,10 @@ export function NoteViewer({
      * keys before the area is dragged out, and that drag goes to the
      * operating system, not to this page.
      */
+    const isWindows = /Windows/i.test(navigator.userAgent);
+
     const raiseShield = (signal: string) => {
+      if (!screenshotShield) return;
       containerRef.current?.setAttribute('data-shield', 'on');
       if (shieldedRef.current) return;
       shieldedRef.current = true;
@@ -405,6 +414,8 @@ export function NoteViewer({
       const shiftHeld = event.shiftKey || event.key === 'Shift';
       if (commandHeld && shiftHeld) raiseShield('screenshot_keys');
 
+      checkGameBar(event);
+
       // When the final key does arrive, `event.key` is the shifted symbol
       // ('#', '$', '%' on a US Mac keyboard), so match the physical key.
       if (commandHeld && shiftHeld && /^Digit[3-6]$|^KeyS$/.test(event.code)) {
@@ -417,7 +428,23 @@ export function NoteViewer({
     // page from the next one.
     const onKeyUp = (event: KeyboardEvent) => {
       if (event.key === 'PrintScreen') raiseShield('print_screen');
+      checkGameBar(event);
     };
+
+    /**
+     * Xbox Game Bar, on Windows only: Win+G opens it, Win+Alt+R records and
+     * Win+Alt+G saves the last 30 seconds. (Win+Alt+PrtScn is caught as
+     * PrintScreen above.) Windows usually acts on these before the page hears
+     * the final key, so the capture may already be taken — the panel then
+     * works as a warning, and the attempt is still recorded. Checked on key
+     * down and key up, because Windows may swallow one of the two.
+     */
+    function checkGameBar(event: KeyboardEvent) {
+      if (!isWindows || !event.metaKey) return;
+      const gameBar =
+        event.code === 'KeyG' || (event.altKey && event.code === 'KeyR');
+      if (gameBar) raiseShield('game_bar');
+    }
 
     const onBeforePrint = () => flagSuspicious('print_dialog');
 
@@ -444,7 +471,7 @@ export function NoteViewer({
       window.removeEventListener('beforeprint', onBeforePrint);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [flagSuspicious]);
+  }, [flagSuspicious, screenshotShield]);
 
   const lowerShield = useCallback(() => {
     containerRef.current?.removeAttribute('data-shield');
@@ -627,7 +654,7 @@ export function NoteViewer({
                 Screenshots are Prohibited
               </p>
               <p className="text-xs text-muted-foreground">
-                This page is protected by Cookie Notes.
+                This content is copyrighted by Cookie Notes.
               </p>
               <Button size="sm" onClick={lowerShield} autoFocus>
                 Continue reading
