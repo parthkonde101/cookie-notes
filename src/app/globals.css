@@ -342,6 +342,14 @@
   .protected-content[data-shield='on'] canvas {
     visibility: hidden !important;
   }
+
+  /*
+   * Pages far from the screen (see the note reader). Hidden rather than
+   * removed, so they reappear instantly without being redrawn.
+   */
+  .protected-content [data-offscreen] canvas {
+    visibility: hidden;
+  }
 }
 
 @media print {

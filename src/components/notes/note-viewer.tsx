@@ -331,6 +331,68 @@ export function NoteViewer({
     return () => observer.disconnect();
   }, [status, pageCount, report]);
 
+  // --- hide pages far from the screen ---------------------------------------
+
+  /**
+   * Phones can screenshot the whole scrolling page at once: Safari's "Full
+   * Page" screenshot saves it as a PDF, and Android's scrolling screenshot
+   * stitches it into one image. Since painted pages stay painted, one scroll
+   * through a note and one screenshot used to capture every page.
+   *
+   * Pages more than about a screen away from the visible area are now hidden,
+   * so a whole-page capture only finds the few pages around the reader.
+   *
+   * Only visibility changes. The painted pixels stay in the canvas, so a page
+   * coming back is shown on the next frame with nothing redrawn, and readers
+   * never wait for it. The attribute is set straight on the DOM so scrolling
+   * causes no React renders at all.
+   */
+  useEffect(() => {
+    if (status !== 'ready' || pageCount === 0) return;
+    const container = containerRef.current;
+    if (!container) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          entry.target.toggleAttribute('data-offscreen', !entry.isIntersecting);
+        }
+      },
+      // One full screen above and below what is visible.
+      { root: null, rootMargin: '100% 0px', threshold: 0 },
+    );
+
+    const elements = container.querySelectorAll<HTMLElement>('[data-page-wrapper]');
+    elements.forEach((element) => observer.observe(element));
+
+    // The observer reports a frame late, which ordinary scrolling never
+    // reveals because pages are shown a screen early. A jump of more than a
+    // screen at once — tapping the iPhone status bar, a page button, a long
+    // drag of the scrollbar — would land on hidden pages for that one frame.
+    // Scroll events run before the frame is painted, so a jump settles the
+    // pages right here instead.
+    let lastY = window.scrollY;
+    const onScroll = () => {
+      const y = window.scrollY;
+      const jumped = Math.abs(y - lastY) > window.innerHeight;
+      lastY = y;
+      if (!jumped) return;
+      const margin = window.innerHeight;
+      elements.forEach((element) => {
+        const rect = element.getBoundingClientRect();
+        const near = rect.bottom > -margin && rect.top < window.innerHeight + margin;
+        element.toggleAttribute('data-offscreen', !near);
+      });
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('scroll', onScroll);
+      elements.forEach((element) => element.removeAttribute('data-offscreen'));
+    };
+  }, [status, pageCount]);
+
   // --- reading time --------------------------------------------------------
 
   useEffect(() => {
